@@ -43,6 +43,105 @@ private val HISTORY_CHANGED_SCRIPT = """
 """.trimIndent()
 
 /**
+ * Accessibility label injector for Home Assistant dashboard.
+ * Adds aria-label/role to interactive elements for TalkBack / screen readers.
+ * No visual changes — only augments missing accessibility attributes.
+ */
+private val A11Y_SCRIPT = """
+// ha-a11y.js — Home Assistant panosunu ekran okuyucu için etiketler.
+// Görünümü DEĞİŞTİRMEZ; yalnızca eksik aria-label/role nitelikleri yazar.
+const LOG = (...a) => console.log('[a11y]', ...a);
+
+const stateText = (hass, eid) => {
+  if (!eid) return '';
+  const st = hass && hass.states && hass.states[eid];
+  if (!st) return '';
+  const nm = (st.attributes && st.attributes.friendly_name) || eid;
+  return `\${nm}: \${st.state}`;
+};
+
+const cardName = (el) => {
+  const card = el.closest('ha-card');
+  if (!card) return '';
+  const h = card.querySelector('.card-header, ha-card-header, .card-title');
+  if (h && h.textContent.trim()) return h.textContent.trim().slice(0, 80);
+  const t = (card.textContent || '').trim().replace(/\\s+/g, ' ');
+  return t.slice(0, 60);
+};
+
+const findEntity = (el) => {
+  let n = el;
+  while (n && n !== document.body) {
+    if (n.entity && typeof n.entity === 'string') return n.entity;
+    if (n._hass && n.entity) return n.entity;
+    n = n.parentElement;
+  }
+  return '';
+};
+
+const labelFor = (el, hass) => {
+  const eid = findEntity(el);
+  const parts = [];
+  const card = cardName(el);
+  if (eid) parts.push(stateText(hass, eid));
+  else if (card) parts.push(card);
+  const txt = (el.textContent || '').trim();
+  if (txt && txt.length < 40) parts.push(txt);
+  const ic = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'));
+  if (!parts.length && ic) parts.push(ic);
+  return parts.join(' — ').slice(0, 120);
+};
+
+const SEL = 'ha-entity-toggle, ha-toggle-button-entity-row, ha-control-switch,' +
+  ' mwc-switch, button[mwc-], mwc-icon-button, mdc-icon-button, button, [role="button"],' +
+  ' ha-service-call, ha-alarm-panel, ha-vacuum-map-card, ha-timer, ha-lock-code,' +
+  ' ha-media-player, ha-entities-card, hui-picture-entity-card, ha-floor-hero-card,' +
+  ' hui-area-card, ha-area-card, a';
+
+const LABELLED = new WeakSet();
+
+const labelTree = (root, hass) => {
+  let els;
+  try { els = root.querySelectorAll(SEL); } catch (e) { return; }
+  for (const el of els) {
+    if (LABELLED.has(el)) continue;
+    LABELLED.add(el);
+    const cur = el.getAttribute('aria-label');
+    if (!cur) {
+      const lab = labelFor(el, hass);
+      if (lab) el.setAttribute('aria-label', lab);
+    }
+    const role = el.getAttribute('role');
+    if (!role && (el.tagName === 'BUTTON' || el.tagName === 'MWC-SWITCH' || el.tagName === 'HA-CONTROL-SWITCH')) {
+      el.setAttribute('role', 'button');
+    }
+  }
+  // gölge ağaçlarına in (yalnız görünür kart kökleriyle sınırlı — performans)
+  let all;
+  try { all = root.querySelectorAll('*'); } catch (e) { return; }
+  for (const el of all) {
+    if (el.shadowRoot) labelTree(el.shadowRoot, hass);
+  }
+};
+
+const tick = () => {
+  const lovelace = document.querySelector('home-assistant');
+  const hass = lovelace && lovelace.hass;
+  labelTree(document, hass);
+};
+
+let t = 0;
+const obs = new MutationObserver(() => {
+  clearTimeout(t);
+  t = setTimeout(tick, 800);
+});
+obs.observe(document.body, { childList: true, subtree: true });
+tick();
+setInterval(tick, 5000); // geç açılan görünümler için yumuşak yoklama
+LOG('etiketleyici etkin');
+""".trimIndent()
+
+/**
  * Factory for creating [HAWebViewClient] instances dedicated to loading Home Assistant frontend.
  *
  * The created clients handle Home Assistant-specific concerns such as TLS client authentication,
@@ -352,24 +451,26 @@ class WebViewHistoryObserver internal constructor(private val onCanGoBackChanged
      */
     @SuppressLint("RequiresFeature")
     private fun WebView.registerHistoryChangesListener() {
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
-        ) {
-            // Frames (e.g. iframe panels) can be on any origin. The message carries no data and
-            // because of that are safe to accept from all origins.
-            val allowedOriginRules = setOf("*")
-            WebViewCompat.addWebMessageListener(this, HISTORY_CHANGED_LISTENER, allowedOriginRules) {
-                    webView,
-                    _,
-                    _,
-                    _,
-                    _,
-                ->
-                onCanGoBackChanged(webView.canGoBack())
-            }
-            WebViewCompat.addDocumentStartJavaScript(this, HISTORY_CHANGED_SCRIPT, allowedOriginRules)
-        } else {
-            Timber.w("History changes not observable, back navigation inside iframes may be skipped")
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+        WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+    ) {
+        // Frames (e.g. iframe panels) can be on any origin. The message carries no data and
+        // because of that are safe to accept from all origins.
+        val allowedOriginRules = setOf("*")
+        WebViewCompat.addWebMessageListener(this, HISTORY_CHANGED_LISTENER, allowedOriginRules) {
+                webView,
+                _,
+                _,
+                _,
+                _,
+            ->
+            onCanGoBackChanged(webView.canGoBack())
         }
+        WebViewCompat.addDocumentStartJavaScript(this, HISTORY_CHANGED_SCRIPT, allowedOriginRules)
+        // Accessibility label injector — runs at document start before page scripts
+        WebViewCompat.addDocumentStartJavaScript(this, A11Y_SCRIPT, allowedOriginRules)
+    } else {
+        Timber.w("History changes not observable, back navigation inside iframes may be skipped")
+    }
     }
 }
